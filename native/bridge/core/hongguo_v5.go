@@ -49,6 +49,7 @@ const (
 	// "v5-single" / "v5-pure" / "v5-native" / "v5-sidecar"。成功路径也留痕，
 	// 否则无法判断某一版客户端到底走的是单集 POST、批量 POST、Unicorn 还是 Python。
 	v5SourceSingle  = "single"
+	v5SourceTab     = "tab"
 	v5SourceNative  = "native"
 	v5SourcePureGo  = "pure"
 	v5SourceSidecar = "sidecar"
@@ -349,7 +350,24 @@ func resolveViaV5Uncached(ctx context.Context, c *sdk.Client, profilePath, episo
 		return nil, model.ContentKey{}, "", ctx.Err()
 	}
 	if debugV5 {
-		fmt.Fprintf(os.Stderr, "[v5] single failed err=%v；回落批量 pure\n", singleErr)
+		fmt.Fprintf(os.Stderr, "[v5] single failed err=%v；回落 tab-get\n", singleErr)
+	}
+
+	// ⓪b 无正文 video_tab GET（2026-12-04 接入）：与单集 POST 是两条不同的
+	// 请求形态，POST 全空时 GET 常仍有应答。形态用 V5ShapeTabGET 自带的版本
+	// 与 UA（它已验证，套 74532 画像反而可能被拒）。
+	tabPB, tabKey, tabErr := resolveTabGetV5(ctx, c, episodeID)
+	if tabPB != nil {
+		if debugV5 {
+			fmt.Fprintf(os.Stderr, "[v5] tab ok ep=%s err=%v\n", episodeID, tabErr)
+		}
+		return tabPB, tabKey, v5SourceTab, tabErr
+	}
+	if ctx.Err() != nil {
+		return nil, model.ContentKey{}, "", ctx.Err()
+	}
+	if debugV5 {
+		fmt.Fprintf(os.Stderr, "[v5] tab failed err=%v；回落批量 pure\n", tabErr)
 	}
 
 	// ① 纯 Go V5 批量签名（v0.4.0 移植，无 cgo / 无 Python / 无 .so）。
@@ -414,17 +432,18 @@ func resolveViaV5Uncached(ctx context.Context, c *sdk.Client, profilePath, episo
 	}
 
 	// ③ Python sidecar 兜底（桌面端：内嵌运行时；安卓必然不可用）。
-	note := oneLineReason(fmt.Errorf("single: %v; pure: %v; native: %v", singleErr, pureErr, nerr), 600)
+	note := oneLineReason(fmt.Errorf("single: %v; tab: %v; pure: %v; native: %v",
+		singleErr, tabErr, pureErr, nerr), 600)
 	script := findSidecarScript()
 	if script == "" {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-script-missing", note)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-script-missing", note)
 	}
 	python := sidecarPython()
 	if python == "" {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-python-missing", note)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-python-missing", note)
 	}
 	if dataDir == "" {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-datadir-missing", note)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-datadir-missing", note)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, sidecarTimeout)
@@ -437,14 +456,14 @@ func resolveViaV5Uncached(ctx context.Context, c *sdk.Client, profilePath, episo
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-run: %v (%.200s)", note, err, out)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-run: %v (%.200s)", note, err, out)
 	}
 	var parsed sidecarOutput
 	if err := json.Unmarshal(out, &parsed); err != nil {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-decode: %w (%.200s)", note, err, out)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-decode: %v (%.200s)", note, err, out)
 	}
 	if !parsed.OK || parsed.Result == nil {
-		return nil, model.ContentKey{}, "", fmt.Errorf("v5: %s; sidecar-failed: %s", note, parsed.Error)
+		return nil, model.ContentKey{}, "", v5Exhausted("%s; sidecar-failed: %s", note, parsed.Error)
 	}
 	// 包成 SDK 解析器认识的信封：{"code":0,"data":{"video_model":…}}
 	pb, err := sdk.ParsePlaybackJSON([]byte(*parsed.Result), episodeID)
@@ -492,47 +511,154 @@ func negotiateCodecV5(ctx context.Context, c *sdk.Client, episodeID string, base
 	return nil
 }
 
+const (
+	// v5ProfileDefaultCode/Name 是单集取流的客户端画像。74532 / 7.4.5.32 是
+	// hongguo-android-cast 0.13.20 的生产值（同一套 369 签名的配套参数，
+	// 官方 APK 74532 的 libmetasec_ml.so 与画像自洽）。
+	v5ProfileDefaultCode = "74532"
+	v5ProfileDefaultName = "7.4.5.32"
+)
+
+// v5Profile 取单集形态的客户端版本画像。服务端换画像时不必发版：
+// HONGGUO_V5_PROFILE=74332 回滚到旧画像，74732 用更新一代的画像。
+func v5Profile() (code, name string) {
+	switch strings.TrimSpace(os.Getenv("HONGGUO_V5_PROFILE")) {
+	case "74332":
+		return "74332", "7.4.3.32"
+	case "74732":
+		return "74732", "7.4.7.32"
+	}
+	return v5ProfileDefaultCode, v5ProfileDefaultName
+}
+
+// withV5Profile 把画像写进形态：version_code/version_name 会同时进入 query、
+// UA 与 x-medusa 明文字段 7，三者必须同源，所以只在这里改一处。
+func withV5Profile(shape sdk.V5Shape) sdk.V5Shape {
+	shape.VersionCode, shape.VersionName = v5Profile()
+	return shape
+}
+
+// singleShapes 生成单集形态的三个 host（reading / sinfonlineb / lf）。
+// 官方 7.4.x 客户端在三条线之间切换，单域名 200 + 0 字节时换域往往立刻恢复。
+func singleShapes(code, name string) []sdk.V5Shape {
+	primary := sdk.V5ShapeSinglePOST()
+	primary.VersionCode, primary.VersionName = code, name
+	backup := primary
+	backup.Host = "https://api5-normal-sinfonlineb.fqnovel.com"
+	backup.Name = "single-post-v5(b)"
+	lf := primary
+	lf.Host = "https://api5-normal-lf.fqnovel.com"
+	lf.Name = "single-post-v5(lf)"
+	return []sdk.V5Shape{primary, backup, lf}
+}
+
+// v5ProfileEscalation 返回画像阶梯的备选档；显式指定 HONGGUO_V5_PROFILE 时返回空
+// （用户已经选了版本，不擅自再升）。
+func v5ProfileEscalation() (code, name string) {
+	if strings.TrimSpace(os.Getenv("HONGGUO_V5_PROFILE")) != "" {
+		return "", ""
+	}
+	if v5ProfileDefaultCode == "74732" {
+		return "", ""
+	}
+	return "74732", "7.4.7.32"
+}
+
+// trySingleShape 尝试一个单集形态；模型到手就做编码协商与内容密钥派生。
+// 返回的 pb 非空即视为「这一腿成功」，key 失败时同时带回原因。
+func trySingleShape(ctx context.Context, c *sdk.Client, episodeID string, shape sdk.V5Shape) (*model.Playback, model.ContentKey, error) {
+	_, pb, err := c.ResolvePlaybackV5Shape(ctx, episodeID, shape)
+	if pb == nil {
+		return nil, model.ContentKey{}, err
+	}
+	// 编码协商：首推全 bytevc2（开源内核解不了）时，按 codec_type=1→3
+	// 重取，命中可播档即停（参考 hongguoTV-fyworld PlaybackNegotiation）。
+	// 协商失败保留原 bytevc2 模型，行为不劣化。
+	if allStreamsBytevc2(pb) {
+		if negotiated := negotiateCodecV5(ctx, c, episodeID, shape); negotiated != nil {
+			pb = negotiated
+		}
+	}
+	key, kerr := sdk.ContentKey(pb)
+	if errors.Is(kerr, sdk.ErrNotProtected) {
+		return pb, model.ContentKey{}, nil
+	}
+	if kerr != nil {
+		return pb, model.ContentKey{}, kerr
+	}
+	return pb, key, nil
+}
+
 func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (*model.Playback, model.ContentKey, error) {
 	if c == nil {
 		return nil, model.ContentKey{}, errors.New("single: client-missing")
 	}
-	primary := sdk.V5ShapeSinglePOST()
-	backup := primary
-	backup.Host = "https://api5-normal-sinfonlineb.fqnovel.com"
-	backup.Name = "single-post-v5(b)"
-
+	code, name := v5Profile()
 	var firstErr error
-	for _, shape := range []sdk.V5Shape{primary, backup} {
+	for _, shape := range singleShapes(code, name) {
 		if err := ctx.Err(); err != nil {
 			return nil, model.ContentKey{}, err
 		}
-		_, pb, err := c.ResolvePlaybackV5Shape(ctx, episodeID, shape)
+		pb, key, err := trySingleShape(ctx, c, episodeID, shape)
 		if pb != nil {
-			// 编码协商：首推全 bytevc2（开源内核解不了）时，按 codec_type=1→3
-			// 重取，命中可播档即停（参考 hongguoTV-fyworld PlaybackNegotiation）。
-			// 协商失败保留原 bytevc2 模型，行为不劣化。
-			if allStreamsBytevc2(pb) {
-				if negotiated := negotiateCodecV5(ctx, c, episodeID, shape); negotiated != nil {
-					pb = negotiated
-				}
-			}
-			key, kerr := sdk.ContentKey(pb)
-			if errors.Is(kerr, sdk.ErrNotProtected) {
-				return pb, model.ContentKey{}, nil
-			}
-			if kerr != nil {
-				return pb, model.ContentKey{}, kerr
-			}
-			return pb, key, nil
+			return pb, key, err
 		}
 		if firstErr == nil {
 			firstErr = err
+		}
+	}
+	// 画像阶梯：默认画像在三个 host 上全空时，补一次更新的画像。
+	// 只补一次、只打 reading——匿名设备有播放配额，铺「画像 × host」矩阵
+	// 会把配额烧光却仍拿不到模型。
+	if escCode, escName := v5ProfileEscalation(); escCode != "" {
+		shape := sdk.V5ShapeSinglePOST()
+		shape.VersionCode, shape.VersionName = escCode, escName
+		shape.Name = "single-post-v5(escalate-" + escCode + ")"
+		if err := ctx.Err(); err != nil {
+			return nil, model.ContentKey{}, err
+		}
+		pb, key, err := trySingleShape(ctx, c, episodeID, shape)
+		if pb != nil {
+			return pb, key, err
 		}
 	}
 	if firstErr == nil {
 		firstErr = errors.New("single: no playback model")
 	}
 	return nil, model.ContentKey{}, firstErr
+}
+
+// resolveTabGetV5 用**无正文**的 video_tab GET 取流：与单集 POST 是两条不同
+// 请求形态，POST 侧空响应时它是廉价的一条备用腿（一次 GET，无 body）。
+//
+// 形态直接用 sdk.V5ShapeTabGET()：它带自己验证过的版本/UA 组合（73932 + 71332 UA），
+// 不套 v5Profile 的 74532 画像。
+func resolveTabGetV5(ctx context.Context, c *sdk.Client, episodeID string) (*model.Playback, model.ContentKey, error) {
+	if c == nil {
+		return nil, model.ContentKey{}, errors.New("tab: client-missing")
+	}
+	_, pb, err := c.ResolvePlaybackV5Shape(ctx, episodeID, sdk.V5ShapeTabGET())
+	if pb == nil {
+		if err == nil {
+			err = errors.New("tab: no playback model")
+		}
+		return nil, model.ContentKey{}, err
+	}
+	key, kerr := sdk.ContentKey(pb)
+	if errors.Is(kerr, sdk.ErrNotProtected) {
+		return pb, model.ContentKey{}, nil
+	}
+	if kerr != nil {
+		return pb, model.ContentKey{}, kerr
+	}
+	return pb, key, nil
+}
+
+// v5Exhausted 把「整条 v5 链都拿不到模型」标成设备级错误：上层
+// callWithDeviceHeal 会换一台匿名设备并重跑一次（服务端对每台设备有配额，
+// 空模型常是设备被限而非接口下线）。原始原因保留在消息里，便于诊断。
+func v5Exhausted(format string, args ...any) error {
+	return fmt.Errorf("%w: v5: %s", sdk.ErrAnonymousLimited, fmt.Sprintf(format, args...))
 }
 
 // resolvePureGoV5 用纯 Go 的 V5 签名取流（vendor 的 sdk.ResolvePlaybackV5）。
@@ -566,6 +692,9 @@ func warmupPlayback(profilePath string) error {
 	if dataDir == "" {
 		return errors.New("warmup: profile-path-missing")
 	}
+	// 详情/弹幕用的本地签名器共用同一份设备与素材，顺手预热：
+	// 否则第一次打开详情页要等引擎装载（数秒）。失败不阻塞预热整体流程。
+	warmLocalSigner(profilePath)
 	err := hongguov5.Warmup(dataDir)
 	if errors.Is(err, hongguov5.ErrNativeUnavailable) {
 		return nil

@@ -48,6 +48,9 @@ type Options struct {
 	// 请求链与未打补丁时逐字节一致。SignerToken 仅在服务设置 SIGNER_TOKEN 时需要。
 	SignerURL   string
 	SignerToken string
+	// SignerSkipPlayback 为本项目扩展（P16）：为真时取流端点不交给签名服务重签。
+	// 进程内本地签名服务用 true——取流请求已由 SDK 的 V5 播放签名器签好。
+	SignerSkipPlayback bool
 	// DeviceResets 限定一次调用最多换几台新的匿名设备。服务端拒绝当前设备
 	// （ErrDeviceRejected），或播放接口返回空结果（ErrAnonymousLimited；
 	// 2026-10-29 起，服务端对每台匿名设备大约只给一次播放模型）时，

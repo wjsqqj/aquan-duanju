@@ -100,7 +100,7 @@ func newClient(profilePath, configJSON string) string {
 		return envelopeJSON(nil, err)
 	}
 	var opts sdk.Options
-	cfg.apply(&opts)
+	cfg.apply(&opts, profilePath)
 	c, err := adapters.NewClient(profilePath, opts)
 	if err != nil {
 		return envelopeJSON(nil, err)
@@ -181,9 +181,16 @@ type deviceResetter interface {
 // 或取流接口没给模型（PLAYBACK_UNAVAILABLE）。这三类都换一台新注册的设备再试
 // 一次——只换一次，注册接口本身有 IP 级配额。
 func deviceLimited(err error) bool {
-	return errors.Is(err, sdk.ErrAnonymousLimited) ||
+	if errors.Is(err, sdk.ErrAnonymousLimited) ||
 		errors.Is(err, sdk.ErrDeviceRejected) ||
-		errors.Is(err, sdk.ErrPlaybackUnavailable)
+		errors.Is(err, sdk.ErrPlaybackUnavailable) {
+		return true
+	}
+	// 110001（验签前短路）在换成真签名后仍会偶发：签名器冷启动、当前匿名设备被限。
+	// 它可自愈，按设备级错误换设备重试一次；重试仍失败才由 errorJSON 映射成
+	// SOURCE_BLOCKED。这里刻意不切换官网 SSR——SSR 只作手动兜底。
+	var codeErr *sdk.CodeError
+	return errors.As(err, &codeErr) && codeErr.Code == 110001
 }
 
 // callWithDeviceHeal 执行 run；遇到设备限流/被拒时重置匿名设备并把同一
@@ -238,7 +245,7 @@ func parseConfig(raw string) (config, error) {
 	return cfg, nil
 }
 
-func (cfg config) apply(opts *sdk.Options) {
+func (cfg config) apply(opts *sdk.Options, profilePath string) {
 	opts.APIOrigin = cfg.APIOrigin
 	opts.RegisterOrigin = cfg.RegisterOrigin
 	opts.DistributionOrigin = cfg.DistributionOrigin
@@ -250,10 +257,28 @@ func (cfg config) apply(opts *sdk.Options) {
 	// 因此显式关闭上游自动换设备，换设备策略只保留 callWithDeviceHeal 一处。
 	opts.DeviceResets = sdk.Int(0)
 	// 签名服务热备：SDK 通道（v5-pure/single）通过 Options 挂载；
-	// 原生通道（v5-native）通过 hongguov5 的全局配置挂载。未配置时都为空操作。
-	opts.SignerURL = cfg.SignerURL
+	// 原生通道（v5-native）通过 hongguov5 的全局配置挂载。
+	//
+	// 未显式配置外部 signerUrl 时，SDK 通道改用进程内的本地签名服务
+	// （loopback /feature-hash → 官方 .so）。这是详情/弹幕 110001 的修复点：
+	// 它们的请求由 SDK 的旧代际签名器签，只有换成真签名才能通过。
+	// 原生通道**不**挂本地服务：它本来就用官方 .so，二次重签只会浪费一次签名。
+	signerURL := strings.TrimSpace(cfg.SignerURL)
+	external := signerURL != ""
+	if !external {
+		enableLocalSigner(v5DataDir(profilePath))
+	}
+	opts.SignerURL = signerURL
 	opts.SignerToken = cfg.SignerToken
-	hongguov5.ConfigureRemoteSigner(cfg.SignerURL, cfg.SignerToken)
+	// 本地服务只管「非取流」请求：取流已由 SDK 的 V5 播放签名器签好，
+	// 通用签名重签会让 v5-single 恒空、回落 v5-pure（2026-12-04 实测）。
+	// 外部签名服务保留覆盖取流的既有语义。
+	opts.SignerSkipPlayback = !external
+	if external {
+		hongguov5.ConfigureRemoteSigner(cfg.SignerURL, cfg.SignerToken)
+	} else {
+		hongguov5.ConfigureRemoteSigner("", "")
+	}
 }
 
 // method 是一个可按名字调用的 SDK 方法：args 是参数数组的各项。
@@ -396,7 +421,9 @@ var methods = map[string]method{
 		return castRelayStart(opts)
 	}),
 	// configureSigner 运行时热切换签名服务，无需重建客户端。
-	// 参数 JSON：[{"url":"http://127.0.0.1:19830","token":""}]；url 为空即关闭热备。
+	// 参数 JSON：[{"url":"http://127.0.0.1:19830","token":""}]。
+	// url 为空 = 用内置的本地签名服务（官方 .so，见 locsigner.go），
+	// 内置服务也起不来时才真正关闭热备（回到 SDK 内置签名）。
 	"configureSigner": func(ctx context.Context, c *sdk.Client, a []json.RawMessage) (any, error) {
 		var opts struct {
 			URL   string `json:"url"`
@@ -405,10 +432,19 @@ var methods = map[string]method{
 		if err := arg(a, 0, &opts); err != nil {
 			return nil, err
 		}
-		// 两层同时生效：SDK 通道（v5-pure/single）+ 原生通道（v5-native）。
-		sdk.ConfigureRemoteSigner(opts.URL, opts.Token)
-		hongguov5.ConfigureRemoteSigner(opts.URL, opts.Token)
-		return map[string]any{"applied": true}, nil
+		url := strings.TrimSpace(opts.URL)
+		// 外部服务：两层都挂（SDK 通道 + 原生通道），沿用覆盖取流的既有语义。
+		// 未配置：SDK 通道走进程内本地签名钩子，原生通道自己就是真签名，不挂。
+		if url != "" {
+			disableLocalSigner()
+			sdk.ConfigureRemoteSigner(url, opts.Token)
+			hongguov5.ConfigureRemoteSigner(url, opts.Token)
+			return map[string]any{"applied": true, "signer": url}, nil
+		}
+		enableLocalSigner(v5DataDir(profilePathOf(c)))
+		sdk.ConfigureRemoteSignerScoped("", "", true)
+		hongguov5.ConfigureRemoteSigner("", "")
+		return map[string]any{"applied": true, "signer": "local"}, nil
 	},
 	// configurePlaybackChannel 运行时切换取址通道（来自远程 runtime 配置）。
 	// 参数 JSON：[{"channel":""}]；"" = 全链，v5/webplay/appchain = 只走该通道。

@@ -99,7 +99,7 @@ func NewClient(opts Options) (*Client, error) {
 	// 配置从进程级 ConfigureRemoteSigner 读取，故运行时热切换无需重建客户端。
 	// endpoint 为空时 wrapper 直接透传，请求链与未打补丁时逐字节一致。
 	transport := newRemoteSigner(opts.Transport)
-	ConfigureRemoteSigner(opts.SignerURL, opts.SignerToken)
+	ConfigureRemoteSignerScoped(opts.SignerURL, opts.SignerToken, opts.SignerSkipPlayback)
 	return &Client{
 		device:         opts.Device.OrDefault(),
 		retryAttempts:  attempts,
