@@ -309,7 +309,7 @@ var methods = map[string]method{
 		return c.NewReleases(ctx, q)
 	},
 	"getSeries": oneString(func(ctx context.Context, c *sdk.Client, id string) (any, error) {
-		return getSeriesWithWebFallback(ctx, c, id)
+		return c.GetSeries(ctx, id)
 	}),
 	"getSeriesBatch": arg0[[]string](func(ctx context.Context, c *sdk.Client, ids []string) (any, error) {
 		return c.GetSeriesBatch(ctx, ids)
@@ -320,7 +320,7 @@ var methods = map[string]method{
 		if err := args2(a, &id, &o); err != nil {
 			return nil, err
 		}
-		return listEpisodesWithWebFallback(ctx, c, id, o)
+		return c.ListEpisodes(ctx, id, o)
 	},
 	"seasons": oneString(func(ctx context.Context, c *sdk.Client, id string) (any, error) {
 		return c.Seasons(ctx, id)
@@ -735,6 +735,10 @@ func arg0[T any](f func(context.Context, *sdk.Client, T) (any, error)) method {
 	}
 }
 
+// ErrSourceBlocked 表示红果 App 详情接口返回 110001（验签前短路的源站封锁）。
+// 这不是本机问题，errorJSON 会把它映射成 SOURCE_BLOCKED 给用户明确文案。
+var ErrSourceBlocked = errors.New("source blocked by upstream")
+
 // errorCode 是一个错误码，以及它对应的哨兵错误。移植自 dispatch.ErrorCodes。
 var errorCodes = []struct {
 	Err  error
@@ -774,6 +778,7 @@ var errorCodes = []struct {
 	{ErrDesktopUnsupported, "CAST_DESKTOP_UNSUPPORTED"},
 	// 官网 play-info 游客墙：未登录仅前 5 集可看，后段返回 403。
 	{webplay.ErrLoginRequired, "WEB_LOGIN_REQUIRED"},
+	{ErrSourceBlocked, "SOURCE_BLOCKED"},
 }
 
 // allStreamsBytevc2 报告播放模型的所有流是否都是 bytevc2（字节自研编码，
@@ -818,6 +823,13 @@ func withDiagnostic(err error, diagnostic string) error {
 // 不对应任何哨兵错误时，code 是 "UNKNOWN"。
 // err 带 chainDiagnostic 时追加 diagnostic 字段（日志用，见 withDiagnostic）。
 func errorJSON(err error) map[string]any {
+	// 110001 不在 protocol.codeNames / Classify 中，原本只能落 UNKNOWN。
+	// 先在哨兵表之前识别它，message 仍用原错误文本保留诊断信息。
+	// 双 %w 保留原错误的 Unwrap 链：diagnostic 与取消优先级不能被包装吞掉。
+	var codeErr *sdk.CodeError
+	if errors.As(err, &codeErr) && codeErr.Code == 110001 {
+		err = fmt.Errorf("%w: %w", ErrSourceBlocked, err)
+	}
 	code := "UNKNOWN"
 	for _, e := range errorCodes {
 		if errors.Is(err, e.Err) {

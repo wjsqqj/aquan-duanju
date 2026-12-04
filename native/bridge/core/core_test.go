@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -76,6 +78,66 @@ func TestPlaybackUnavailableHasOwnCode(t *testing.T) {
 	}
 	if m := errorJSON(sdk.ErrAnonymousLimited); m["code"] != "ANONYMOUS_LIMITED" {
 		t.Fatalf("ANONYMOUS_LIMITED 映射被破坏: %v", m["code"])
+	}
+}
+
+// 红果 App 详情接口 110001 是验签前短路的源站封锁：必须映射成明确错误码，
+// 不能继续落 UNKNOWN；原始诊断文本要留在 message 里便于排查。
+func TestErrorJSONSourceBlocked110001(t *testing.T) {
+	base := &sdk.CodeError{Code: 110001, Message: "未知异常"}
+	for _, tc := range []struct {
+		name       string
+		err        error
+		code       string
+		diagnostic string
+	}{
+		{"direct", base, "SOURCE_BLOCKED", ""},
+		{"wrapped", fmt.Errorf("getSeries: %w", base), "SOURCE_BLOCKED", ""},
+		{"with diagnostic", withDiagnostic(base, "v5: down"), "SOURCE_BLOCKED", "v5: down"},
+		// 取消优先级最高：包装 110001 时也不能吞掉 context.Canceled。
+		{"cancelled wins", fmt.Errorf("cancel: %w: %w", context.Canceled, base), "CANCELLED", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := errorJSON(tc.err)
+			if m["code"] != tc.code {
+				t.Fatalf("code = %v, want %s", m["code"], tc.code)
+			}
+			if tc.code == "SOURCE_BLOCKED" && m["retryable"] != false {
+				t.Fatalf("retryable = %v, want false", m["retryable"])
+			}
+			if got, _ := m["diagnostic"].(string); got != tc.diagnostic {
+				t.Fatalf("diagnostic = %q, want %q", got, tc.diagnostic)
+			}
+			msg, _ := m["message"].(string)
+			if !strings.Contains(msg, "openhongguo: 未知异常 (code 110001, unknown)") {
+				t.Fatalf("message 应保留原始诊断文本: %q", msg)
+			}
+		})
+	}
+}
+
+// 除 110001 外，既有错误码映射与重试契约必须零变化。
+func TestErrorJSONNon110001Unchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		code      string
+		retryable bool
+	}{
+		{"rate limited", fmt.Errorf("list: %w", sdk.ErrRateLimited), "RATE_LIMITED", true},
+		{"anonymous limited", sdk.ErrAnonymousLimited, "ANONYMOUS_LIMITED", false},
+		{"other business code", &sdk.CodeError{Code: 101115, Message: "gone"}, "UNKNOWN", false},
+		{"plain error", errors.New("boom"), "UNKNOWN", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := errorJSON(tc.err)
+			if m["code"] != tc.code || m["retryable"] != tc.retryable {
+				t.Fatalf("errorJSON(%v) = %v, want code=%s retryable=%v", tc.err, m, tc.code, tc.retryable)
+			}
+			if msg, _ := m["message"].(string); msg != tc.err.Error() {
+				t.Fatalf("message 应保持原样: got %q, want %q", msg, tc.err.Error())
+			}
+		})
 	}
 }
 

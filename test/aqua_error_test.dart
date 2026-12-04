@@ -37,6 +37,7 @@ void main() {
         AquaCode.endOfList,
         AquaCode.albumUnavailable,
         AquaCode.webLoginRequired,
+        AquaCode.sourceBlocked,
         AquaCode.unknown,
       ];
       for (final c in codes) {
@@ -63,6 +64,17 @@ void main() {
       );
       expect(e.friendlyText, contains('前 5 集'));
       expect(e.friendlyText, contains('登录'));
+    });
+
+    test('源站封锁码说明非本机问题，不误导重置设备或换线路', () {
+      final e = AquaException(
+        code: AquaCode.sourceBlocked,
+        message: 'openhongguo: 未知异常 (code 110001, unknown)',
+        retryable: false,
+      );
+      expect(e.friendlyText, '红果内容源暂时不可用（服务端限制），不是本机问题；请稍后再试或换一部剧');
+      expect(e.friendlyText, isNot(contains('重置设备')));
+      expect(e.friendlyText, isNot(contains('换线路')));
     });
 
     test('未知 code 回落默认文案并带上 code（便于定位）', () {

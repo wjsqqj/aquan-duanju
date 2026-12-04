@@ -41,6 +41,9 @@ class AquaCode {
   static const castRelayInternal = 'CAST_RELAY_INTERNAL';
   /// 官网 play-info 游客墙：未登录仅前 5 集可看，后段返回 403。
   static const webLoginRequired = 'WEB_LOGIN_REQUIRED';
+
+  /// 红果 App 详情接口 110001：验签前短路的源站封锁，非本机问题。
+  static const sourceBlocked = 'SOURCE_BLOCKED';
   static const unknown = 'UNKNOWN';
 }
 
@@ -118,6 +121,8 @@ class AquaException implements Exception {
         return '中继参数无效';
       case AquaCode.webLoginRequired:
         return '该集需登录观看：红果官网未登录仅开放前 5 集，请用红果 App 登录或观看前 5 集';
+      case AquaCode.sourceBlocked:
+        return '红果内容源暂时不可用（服务端限制），不是本机问题；请稍后再试或换一部剧';
       case AquaCode.castRelayNoSession:
         return '中继会话已结束';
       case AquaCode.castRelayInternal:
