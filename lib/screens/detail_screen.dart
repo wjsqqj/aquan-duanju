@@ -3,10 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/aqua_api.dart';
+import '../core/aqua_error.dart';
 import '../core/auto_retry.dart';
+import '../core/error_log.dart';
 import '../core/last_route.dart';
 import '../core/resume_rules.dart';
 import '../core/season_number.dart';
+import '../core/series_id.dart';
 import '../core/series_meta.dart';
 import '../models/models.dart';
 import '../store/stores.dart';
@@ -79,6 +82,7 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _loading = true;
   bool _loadingMoreEpisodes = false;
   Object? _error;
+  bool _invalidId = false;
   bool _descExpanded = false;
   Album? _album;
   bool _didAutoplay = false;
@@ -106,9 +110,25 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Future<void> _reload() async {
+    // 所有入口共用守卫：冷启动恢复 / 随机播放 / CLI 会绕过 openDetail，
+    // 存量历史 key（xifan: / sourceKey:itemId）进详情接口只会得到 UNKNOWN。
+    if (!isHongguoSeriesId(widget.seriesId)) {
+      ErrorLog.instance.record(
+        '详情',
+        '非法 seriesId，跳过详情请求 seriesId=${widget.seriesId}',
+      );
+      if (!mounted) return;
+      setState(() {
+        _invalidId = true;
+        _loading = false;
+        _error = null;
+      });
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
+      _invalidId = false;
     });
     try {
       final scope = AppScope.read(context);
@@ -118,12 +138,23 @@ class _DetailScreenState extends State<DetailScreen> {
       Recommend? recommend;
       try {
         recommend = await api.seriesRecommend(widget.seriesId);
-      } catch (_) {/* 相关推荐失败不打断详情 */}
+      } catch (e) {
+        // 相关推荐失败不打断详情，但必须留痕（失败只落 UI = 日志断链）。
+        ErrorLog.instance.record(
+          '详情·次要',
+          '相关推荐失败 ${widget.seriesId}：${errorLogText(e)}',
+        );
+      }
       Album? album;
       if (series.isMultiSeason && series.relatedAlbumId.isNotEmpty) {
         try {
           album = await api.seasons(widget.seriesId);
-        } catch (_) {}
+        } catch (e) {
+          ErrorLog.instance.record(
+            '详情·次要',
+            '分季列表失败 ${widget.seriesId}：${errorLogText(e)}',
+          );
+        }
       }
       await scope.history.ensureLoaded();
       await scope.follows.ensureLoaded();
@@ -160,6 +191,8 @@ class _DetailScreenState extends State<DetailScreen> {
         });
       }
     } catch (e) {
+      // 主失败带 stack 与 diagnostic：UI 面板之外必须能在「错误日志」定位。
+      ErrorLog.instance.record('详情', errorLogText(e), StackTrace.current);
       if (!mounted) return;
       setState(() {
         _error = e;
@@ -317,8 +350,10 @@ class _DetailScreenState extends State<DetailScreen> {
     final series = _series;
     final AppMetrics m = context.app.metrics;
     return Scaffold(
-      body: _loading
-          ? _loadingBody(context)
+      body: _invalidId
+          ? _invalidIdBody(context)
+          : _loading
+              ? _loadingBody(context)
           : _error != null
               ? _errorBody(context)
               : SafeArea(
@@ -360,45 +395,47 @@ class _DetailScreenState extends State<DetailScreen> {
                         ),
                 ),
       // 详情页已经有「继续播放」FAB，不能抢占插槽：回顶按钮排在它上方。
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        spacing: context.app.metrics.s12,
-        children: [
-          BackToTopFab(controller: _pageScroll),
-          if (!_loading && _error == null && _episodes.isNotEmpty) ...[
-            // E4 胶片抖动：桌面 hover 微倾放大（1.035/-1° spring）+ 内容
-            // 三控制器互质周期阶梯抖动（6 帧 step-end），离开即复位。
-            // 纯视觉增强层——MouseRegion/Transform 不参与手势竞技场，
-            // FAB 本体的按压/悬浮语义不动；移动/TV/reduceMotion 静态透传。
-            FxFilmJitter(
-              child: FloatingActionButton.extended(
-                onPressed: () {
-                  final (ep, start) = _resumeTarget();
-                  _play(ep, start);
-                },
-                icon: const Icon(AppIcons.play),
-                // Builder 不监听 store：从播放页 back 回来时 State 还活着，
-                // 历史已变（如刚跳到第 9 集）但文案停在旧值，点击与显示不一致。
-                label: ListenableBuilder(
-                  listenable: AppScope.read(context).history,
-                  builder: (context, _) {
-                    final h = AppScope.read(
-                      context,
-                    ).history.get(widget.seriesId);
-                    // 有未看完记录就报集数（含 position==0 的跳集意图记录），
-                    // 跟 _resumeTarget 的选集逻辑保持同一个真相。
-                    final ep = (h != null && !h.finished)
-                        ? '继续播放 第${h.episode}集'
-                        : '立即播放';
-                    return Text(ep);
-                  },
-                ),
-              ),
+      floatingActionButton: _invalidId
+          ? null
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              spacing: context.app.metrics.s12,
+              children: [
+                BackToTopFab(controller: _pageScroll),
+                if (!_loading && _error == null && _episodes.isNotEmpty) ...[
+                  // E4 胶片抖动：桌面 hover 微倾放大（1.035/-1° spring）+ 内容
+                  // 三控制器互质周期阶梯抖动（6 帧 step-end），离开即复位。
+                  // 纯视觉增强层——MouseRegion/Transform 不参与手势竞技场，
+                  // FAB 本体的按压/悬浮语义不动；移动/TV/reduceMotion 静态透传。
+                  FxFilmJitter(
+                    child: FloatingActionButton.extended(
+                      onPressed: () {
+                        final (ep, start) = _resumeTarget();
+                        _play(ep, start);
+                      },
+                      icon: const Icon(AppIcons.play),
+                      // Builder 不监听 store：从播放页 back 回来时 State 还活着，
+                      // 历史已变（如刚跳到第 9 集）但文案停在旧值，点击与显示不一致。
+                      label: ListenableBuilder(
+                        listenable: AppScope.read(context).history,
+                        builder: (context, _) {
+                          final h = AppScope.read(
+                            context,
+                          ).history.get(widget.seriesId);
+                          // 有未看完记录就报集数（含 position==0 的跳集意图记录），
+                          // 跟 _resumeTarget 的选集逻辑保持同一个真相。
+                          final ep = (h != null && !h.finished)
+                              ? '继续播放 第${h.episode}集'
+                              : '立即播放';
+                          return Text(ep);
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ],
-        ],
-      ),
     );
   }
 
@@ -411,6 +448,36 @@ class _DetailScreenState extends State<DetailScreen> {
       child: Stack(
         children: [
           const Positioned.fill(child: Center(child: AppLoading())),
+          Positioned(
+            left: 0,
+            top: 0,
+            child: BackButton(onPressed: () => Navigator.pop(context)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 非法 id 提示态：不发请求、不重试，只给用户明确的返回出口。
+  ///
+  /// 命中场景：历史 key（`xifan:` / `sourceKey:itemId`）经任意入口进入
+  /// 详情页。重试永远不可能成功，所以不用 `ErrorRetryView`。
+  Widget _invalidIdBody(BuildContext context) {
+    return SafeArea(
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: AppEmptyState(
+              title: '该条目无法打开',
+              description: '可能来自已下线的来源或旧版历史记录，请返回后重新选择。',
+              icon: AppIcons.info,
+              decodeTitle: false,
+              action: FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('返回'),
+              ),
+            ),
+          ),
           Positioned(
             left: 0,
             top: 0,
@@ -982,18 +1049,22 @@ class _FollowStateMenu extends StatelessWidget {
 ///
 /// [coverHint]：入口卡片已有的封面 URL，仅为兼容既有调用保留——加载态已
 /// 改为整页加载动画，不再渲染封面 / Hero 落点。
+/// [autoplay] / [startEpisode]：继续观看与 CLI 直达播放透传给详情页；
+/// 默认 false / 0，既有调用点零改动。
 void openDetail(
   BuildContext context,
   String seriesId,
   String title, {
   String? coverHint,
   String contentType = '',
+  bool autoplay = false,
+  int startEpisode = 0,
 }) {
-  // 已下线来源的残留 id（见 HistoryStore.loadFromDisk 的同类过滤）：
-  // 红果详情接口只认纯数字 seriesId，硬开只会整页报错。
-  if (seriesId.startsWith('xifan:')) {
+  // 已下线来源 / 旧版历史的残留 key（见 HistoryStore 的同类过滤）：
+  // 红果详情接口只认纯数字 seriesId，硬开只会得到 UNKNOWN。
+  if (!isHongguoSeriesId(seriesId)) {
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('该条目来自已下线的来源')),
+      const SnackBar(content: Text('该条目无法打开，可能来自已下线的来源')),
     );
     return;
   }
@@ -1009,6 +1080,8 @@ void openDetail(
       title: title,
       coverHint: coverHint,
       contentType: contentType,
+      autoplay: autoplay,
+      startEpisode: startEpisode,
     ),
   ));
 }

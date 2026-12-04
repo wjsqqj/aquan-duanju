@@ -22,6 +22,7 @@ import '../core/sources/source_health.dart';
 import '../core/sources/source_probe.dart';
 import '../core/sources/source_import.dart';
 import '../core/sources/source_seed.dart';
+import '../core/series_id.dart';
 import '../core/sync/merge.dart';
 import '../models/models.dart';
 import '../models/play_skip.dart';
@@ -1480,6 +1481,17 @@ abstract class _JsonFileStore extends ChangeNotifier {
   Future<int> importData(Map<String, dynamic> incoming) async => 0;
 }
 
+/// 读盘 / 导入时是否丢弃这条历史 key。
+///
+/// - `xifan:` 是已下线的西饭来源，留着只会让「继续观看」点进详情报 UNKNOWN；
+/// - `sourceKey:itemId` 形态且没有 `source_key` 的残留 key 同样进不了红果详情。
+///
+/// 注意：`SourcePlayerScreen` 正常写入的第三方源历史也是 `sourceKey:itemId`，
+/// 但它带 `source_key`，属于本 app 的合法记录，不能按「非数字」一刀切删除。
+bool shouldDropLegacyHistoryKey(String key, HistoryEntry entry) =>
+    key.startsWith('xifan:') ||
+    (key.contains(':') && !isHongguoSeriesId(key) && entry.sourceKey.isEmpty);
+
 /// 观看历史：series_id → 记录，最近更新在前。
 class HistoryStore extends _JsonFileStore {
   HistoryStore({super.testDirectory}) : super('aquan_history.json');
@@ -1548,15 +1560,15 @@ class HistoryStore extends _JsonFileStore {
     _entries.clear();
     var dropped = 0;
     json.forEach((k, v) {
-      // 已下线的来源（西饭 `xifan:<source>:<duanjuId>`）：留着只会让历史/继续
-      // 观看点进去撞红果详情接口整页报错，加载时直接丢弃并回写。
-      if (k.startsWith('xifan:')) {
+      if (v is! Map<String, dynamic>) return;
+      final entry = HistoryEntry.fromJson(v);
+      // 已下线来源 / 无 source_key 的残留 key：留着只会让历史、继续观看
+      // 点进去撞红果详情接口整页报错，加载时直接丢弃并回写。
+      if (shouldDropLegacyHistoryKey(k, entry)) {
         dropped++;
         return;
       }
-      if (v is Map<String, dynamic>) {
-        _entries[k] = HistoryEntry.fromJson(v);
-      }
+      _entries[k] = entry;
     });
     final pruned = _prune() + dropped;
     _loaded = true;
@@ -1755,6 +1767,8 @@ class HistoryStore extends _JsonFileStore {
       if (value is! Map<String, dynamic>) return;
       final entry = HistoryEntry.fromJson(value);
       if (key.isEmpty || entry.seriesId.isEmpty) return;
+      // 与 loadFromDisk 同一判定：备份不能把坏 key 重新注入。
+      if (shouldDropLegacyHistoryKey(key, entry)) return;
       final existing = _entries[key];
       if (existing == null || entry.updatedAt.isAfter(existing.updatedAt)) {
         _entries[key] = entry;

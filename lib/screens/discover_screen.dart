@@ -1355,20 +1355,15 @@ class _ContinueCard extends StatelessWidget {
           subtitle: entry.episodes > 0
               ? '第${entry.episode}/${entry.episodes}集'
               : '第${entry.episode}集',
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(
-              // 冷启动会话恢复（R1）：观察者靠 name + arguments 记「上次停留页」。
-              settings: RouteSettings(
-                name: kRouteNameDetail,
-                arguments: LastRoute.detail(seriesId: entry.seriesId),
-              ),
-              builder: (_) => DetailScreen(
-                seriesId: entry.seriesId,
-                title: entry.title,
-                coverHint: entry.coverUrl,
-                autoplay: true,
-              ),
-            ),
+          // 统一走 openDetail：内部携带 RouteSettings（冷启动恢复）并对
+          // 存量坏 key 做守卫；contentType 必须透传，否则播完写历史会归「短剧」。
+          onTap: () => openDetail(
+            context,
+            entry.seriesId,
+            entry.title,
+            coverHint: entry.coverUrl,
+            contentType: entry.contentType,
+            autoplay: true,
           ),
         ),
       ),
