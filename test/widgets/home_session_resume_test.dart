@@ -43,7 +43,7 @@ class _SmartClient implements AquaClient {
     Map<String, dynamic>? seriesJson,
     Map<String, dynamic>? episodesJson,
   }) : seriesJson =
-           seriesJson ?? <String, dynamic>{'id': 's2', 'title': '测试剧名'},
+           seriesJson ?? <String, dynamic>{'id': '123456', 'title': '测试剧名'},
        episodesJson = episodesJson ?? <String, dynamic>{'items': <Object>[]};
 
   final Map<String, dynamic> seriesJson;
@@ -355,7 +355,7 @@ void main() {
       tester.pump(const Duration(seconds: 35));
 
   testWidgets('详情页恢复：直落详情页；重建宿主（等价杀进程）恢复可重复', (tester) async {
-    final record = LastRoute.detail(seriesId: 's2');
+    final record = LastRoute.detail(seriesId: '123456');
     final (stores, client) = await buildHarness(
       tester,
       prefs: {'ui.lastRoute': record.encode()},
@@ -365,7 +365,7 @@ void main() {
     expect(find.byType(DetailScreen), findsOneWidget, reason: '直落详情页');
     final detail = tester.widget<DetailScreen>(find.byType(DetailScreen));
     expect(detail.autoplay, isFalse, reason: '详情记录不做播放接力');
-    expect(detail.seriesId, 's2');
+    expect(detail.seriesId, '123456');
     // 恢复入口先拉一次详情做「下架/失败静默」预检，详情页自己再拉一次。
     expect(client.getSeriesCalls, 2);
     expect(stores.history.ensureLoadedCalls, greaterThanOrEqualTo(1));
@@ -382,12 +382,12 @@ void main() {
   });
 
   testWidgets('播放页恢复：借道详情页接力（autoplay true）+ 内容类型透传', (tester) async {
-    final record = LastRoute.player(seriesId: 's2', episode: 3);
+    final record = LastRoute.player(seriesId: '123456', episode: 3);
     final (stores, client) = await buildHarness(
       tester,
       prefs: {'ui.lastRoute': record.encode()},
       historySeed: HistoryEntry(
-        seriesId: 's2',
+        seriesId: '123456',
         title: '测试剧名',
         episode: 3,
         episodes: 20,
@@ -401,7 +401,7 @@ void main() {
     final detail = tester.widget<DetailScreen>(find.byType(DetailScreen));
     expect(detail.autoplay, isTrue, reason: '播放记录走既有「详情→播放」组装链路自动接力');
     expect(detail.contentType, 'manga', reason: '历史内容类型原样透传');
-    expect(detail.seriesId, 's2');
+    expect(detail.seriesId, '123456');
     expect(client.getSeriesCalls, 2);
     // 桩数据没有可播分集，接力到播放页由既有 autoplay 链路在真机上完成；
     // 这里断言不越级构造播放页（组装责任仍归详情页）。
@@ -412,7 +412,7 @@ void main() {
 
   testWidgets('24h 过期：不恢复且清键', (tester) async {
     final stale = LastRoute.detail(
-      seriesId: 's2',
+      seriesId: '123456',
       at: DateTime.now().subtract(kLastRouteTtl),
     );
     final (stores, client) = await buildHarness(
@@ -428,7 +428,7 @@ void main() {
   });
 
   testWidgets('设置关闭：不恢复且记录保留', (tester) async {
-    final record = LastRoute.detail(seriesId: 's2');
+    final record = LastRoute.detail(seriesId: '123456');
     final (stores, client) = await buildHarness(
       tester,
       prefs: {'ui.resumeSession': false, 'ui.lastRoute': record.encode()},
@@ -442,7 +442,7 @@ void main() {
   });
 
   testWidgets('深链命令启动：跳过会话恢复（深链优先）', (tester) async {
-    final record = LastRoute.detail(seriesId: 's2');
+    final record = LastRoute.detail(seriesId: '123456');
     final (stores, client) = await buildHarness(
       tester,
       prefs: {'ui.lastRoute': record.encode()},
@@ -461,7 +461,7 @@ void main() {
   });
 
   testWidgets('拉取失败（下架/网络）：静默清键不弹错', (tester) async {
-    final record = LastRoute.detail(seriesId: 's2');
+    final record = LastRoute.detail(seriesId: '123456');
     final (stores, client) = await buildHarness(
       tester,
       prefs: {'ui.lastRoute': record.encode()},
