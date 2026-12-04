@@ -309,7 +309,7 @@ var methods = map[string]method{
 		return c.NewReleases(ctx, q)
 	},
 	"getSeries": oneString(func(ctx context.Context, c *sdk.Client, id string) (any, error) {
-		return c.GetSeries(ctx, id)
+		return getSeriesWithWebFallback(ctx, c, id)
 	}),
 	"getSeriesBatch": arg0[[]string](func(ctx context.Context, c *sdk.Client, ids []string) (any, error) {
 		return c.GetSeriesBatch(ctx, ids)
@@ -320,7 +320,7 @@ var methods = map[string]method{
 		if err := args2(a, &id, &o); err != nil {
 			return nil, err
 		}
-		return c.ListEpisodes(ctx, id, o)
+		return listEpisodesWithWebFallback(ctx, c, id, o)
 	},
 	"seasons": oneString(func(ctx context.Context, c *sdk.Client, id string) (any, error) {
 		return c.Seasons(ctx, id)
