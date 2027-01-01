@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/aqua_error.dart';
 import '../core/error_log.dart';
 import '../core/last_route.dart';
 import '../theme/app_metrics.dart';
@@ -163,8 +164,11 @@ class _SearchScreenState extends State<SearchScreen> {
         _hot = hot;
         _loadingHot = false;
       });
-    } catch (e) {
+    } catch (e, stack) {
       if (!mounted) return;
+      // 热搜失败此前不落日志：2027-01-01「出了点小问题（UNKNOWN）」事后无从
+      // 取证（真因是红果新增 banner cell 让 lynx_data 变成对象）。
+      ErrorLog.instance.record('搜索', '热搜加载失败：${errorLogText(e)}', stack);
       setState(() {
         _error = e;
         _loadingHot = false;

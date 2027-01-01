@@ -1713,10 +1713,23 @@ func ParseHotSearch(raw []byte) (*model.HotSearch, error) {
 			if err := json.Unmarshal(data, &s); err != nil {
 				return nil, err
 			}
-			data = []byte(s)
+			data = bytes.TrimSpace([]byte(s))
 		}
+		// 【本地补丁 P18】lynx_data 不一定总是 cell 数组：2027-01-01 抓包（plan/v1）
+		// 多了一个图片 banner cell（show_type 486，picture_data），它的 lynx_data 是
+		// **单个对象**的字符串化 JSON。上游一律按 []hotCell 解，碰到它就
+		// 「cannot unmarshal object into Go value of type []protocol.hotCell」，
+		// 整个热搜页报错（UI 表现为搜索页打开即 UNKNOWN）。按首字节分流：`{` 视作
+		// 单元素数组；数组路径与其它形态的错误路径都保持原样。对象形态没有
+		// video_data / cell_data，对结果零贡献，自然跳过。登记：vendor-patches.md P18。
 		var cells []hotCell
-		if err := json.Unmarshal(data, &cells); err != nil {
+		if len(data) > 0 && data[0] == '{' {
+			var single hotCell
+			if err := json.Unmarshal(data, &single); err != nil {
+				return nil, fmt.Errorf("lynx_data: %w", err)
+			}
+			cells = []hotCell{single}
+		} else if err := json.Unmarshal(data, &cells); err != nil {
 			return nil, fmt.Errorf("lynx_data: %w", err)
 		}
 		for _, cell := range cells {
