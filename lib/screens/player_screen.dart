@@ -44,6 +44,7 @@ import '../core/playback_failure.dart';
 import '../core/playback_fallback.dart';
 import '../core/playback_quality_upgrade.dart';
 import '../core/playback_recovery.dart';
+import '../core/playback_self_heal.dart';
 import '../core/playback_storm_guard.dart';
 import '../core/playback_utils.dart';
 import '../core/sources/resolved_playback.dart' show headerOf;
@@ -202,6 +203,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 取流空响应（`PLAYBACK_UNAVAILABLE`）的自动重试：已试次数 + 计时器。
   int _autoRetryCount = 0;
   Timer? _autoRetryTimer;
+
+  /// 自愈重试的冷却：通道级错误点「重试」先重置设备再重开，两次自愈至少隔
+  /// 20s（见 playback_self_heal.dart），冷却窗口内只做普通重试。
+  final _selfHealCooldown = SelfHealCooldown();
 
   /// 当前集的目标起点（最近一次 _openEpisode 传入的 startAt）。
   ///
@@ -5248,7 +5253,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_disposed ||
         _loadingStream ||
         (error == null && _playbackFailure == null) ||
-        playbackNeedsAccess(error)) {
+        !retryOffered(error)) {
       return;
     }
     final retryAllowedAt = _retryAllowedAt;
@@ -5264,7 +5269,59 @@ class _PlayerScreenState extends State<PlayerScreen>
     final position = _position > const Duration(seconds: 10)
         ? _position
         : _retryStartAt;
+    // 通道级错误（取流空响应/熔断/匿名上限/设备被拒…）先自愈再重开：清 v5
+    // 熔断与进程内缓存、轮换两套匿名设备身份——等价「重启应用 + 重置设备」
+    // （2027-01-01 用户实测：原地重试无效，重启+重置才恢复）。冷却窗口内只做
+    // 普通重试，防止连点烧设备注册配额。
+    final selfHeal = error != null && retryNeedsSelfHeal(error) && _selfHealCooldown.ready;
+    if (selfHeal) {
+      ErrorLog.instance.record(
+        '播放',
+        '自愈重试：重置设备并清除通道失败状态'
+        '${error is AquaException ? '（${error.code}）' : ''}',
+      );
+      await _selfHealBeforeRetry();
+      if (_disposed || !mounted) return;
+    } else if (error != null && retryNeedsSelfHeal(error)) {
+      // 不足 1 秒也按 1 秒显示：inSeconds 会截成「还差 0s」，看日志会以为冷却
+      // 已过却没自愈。与上面限流 toast 的取整方式一致。
+      final waitSeconds = (_selfHealCooldown.remaining.inMilliseconds / 1000)
+          .ceil();
+      ErrorLog.instance.record(
+        '播放',
+        '自愈冷却中（还差 ${waitSeconds}s），本次普通重试',
+      );
+    }
     await _openEpisode(_index, position, manual: true, retry: true);
+  }
+
+  /// 自愈重试的第一步：重置设备（Go 侧同时清熔断/缓存并轮换 v5 设备与会话），
+  /// 再预热通道，把设备注册与会话交换挪到等待提示期间。
+  ///
+  /// 期间用准备层盖住错误面板（按钮点不到，天然防重入）。任一步失败都只记
+  /// 日志：自愈不是重试的前提，失败了仍走一次普通重试——Go 侧清熔断发生在
+  /// 注册之前，普通重试照样是真实请求。
+  Future<void> _selfHealBeforeRetry() async {
+    _selfHealCooldown.mark();
+    final api = AppScope.read(context).api;
+    setState(() {
+      _loadError = null;
+      _loadingStream = true;
+      _preparingMessage = '正在重置设备并恢复播放通道…';
+    });
+    try {
+      await api.resetDevice();
+    } catch (e, stack) {
+      ErrorLog.instance.record('自愈重试', '重置设备失败，改为普通重试：$e', stack);
+      return;
+    }
+    if (_disposed || !mounted) return;
+    try {
+      await api.warmup();
+    } catch (e) {
+      // 预热失败不阻塞：通道会在下一次取流时按需初始化。
+      ErrorLog.instance.record('自愈重试', '通道预热失败（不阻塞重试）：$e');
+    }
   }
 
   Widget _buildLoadError(BuildContext context) {
@@ -5317,7 +5374,9 @@ class _PlayerScreenState extends State<PlayerScreen>
               runSpacing: 8,
               alignment: WrapAlignment.center,
               children: [
-                if (!playbackNeedsAccess(e))
+                // 「需要登录」类不给重试；匿名上限/设备被拒/要求验证也给——
+                // 点下去走自愈重试（先重置设备再重开）。
+                if (retryOffered(e))
                   FilledButton.icon(
                     onPressed: _retryCurrentEpisode,
                     icon: const Icon(AppIcons.refresh, size: 18),

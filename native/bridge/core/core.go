@@ -139,6 +139,12 @@ func call(handle int32, method, argsJSON string) string {
 	case "resolvePlayback", "resolvePlaybackWeb", "restoreMissingPlaybackProfile":
 		v, err := m(ctx, c, a)
 		return envelopeJSON(v, err)
+	case "resetDevice":
+		// 重置本身就是换设备：再套 callWithDeviceHeal 会在注册失败时悄悄再注册
+		// 一次（双倍消耗 IP 级注册配额），与「一次点击 = 一次重置」的自愈重试
+		// 语义冲突（2027-01-01）。失败原样上抛，由调用方决定是否再点。
+		v, err := m(ctx, c, a)
+		return envelopeJSON(v, err)
 	default:
 		v, err := callWithDeviceHeal(ctx, c, func(ctx context.Context) (any, error) {
 			return m(ctx, c, a)
@@ -211,6 +217,44 @@ func callWithDeviceHeal(ctx context.Context, c deviceResetter, run func(context.
 		return v, err
 	}
 	return run(ctx)
+}
+
+// resetAllDevices 是 resetDevice 方法的实现：「重置全部匿名设备身份 + 清进程内
+// 失败状态」（2027-01-01）。
+//
+// 背景：此前 resetDevice 只换 SDK 的匿名设备。但取流主力的 v5 通道用的是另一套
+// 设备（<档案目录>/hongguo-v5/hongguo-device.json + hongguo-sdk-session.json，
+// 没有任何轮换入口），而熔断器 / 失败计数 / 在途表 / 解析缓存 / 签名器缓存都
+// 只存在于进程内存——通道全挂时用户在播放器里点「重试」只会撞上 breaker-open，
+// 重启应用 + 重置设备才恢复。现在 resetDevice 等价于后者，供播放器自愈重试与
+// 设置页「重置匿名设备」共用。
+//
+// 顺序有意如此：
+//  1. 先清进程内状态——这一步不会失败；即使后面设备注册失败，熔断器也不该
+//     继续挡着用户的下一次重试。
+//  2. 轮换 v5 身份——尽力而为，删除失败只进结果字段，不阻断。
+//  3. 重置 SDK 设备——沿用既有错误语义：失败上抛。
+//
+// 返回 {sdkDevice, v5Device, v5Error?}（原先返回 null；Dart 侧不读返回值，兼容）。
+// callWithDeviceHeal 不改：自动换设备路径仍只调 c.ResetDevice，避免频繁触发双注册。
+func resetAllDevices(ctx context.Context, c *sdk.Client) (map[string]any, error) {
+	return resetAllDevicesIn(ctx, c, v5DataDir(profilePathOf(c)))
+}
+
+// resetAllDevicesIn 是 resetAllDevices 的主体：client 只需要 ResetDevice，v5Dir 是
+// v5 身份所在目录。拆出来是为了用假 resetter 离线验证顺序与失败语义（真注册要联网）。
+func resetAllDevicesIn(ctx context.Context, c deviceResetter, v5Dir string) (map[string]any, error) {
+	v5ResetState()
+	resetLocalSigner()
+	v5Err := hongguov5.ResetDevice(v5Dir)
+	if err := c.ResetDevice(ctx); err != nil {
+		return nil, err
+	}
+	result := map[string]any{"sdkDevice": true, "v5Device": v5Err == nil}
+	if v5Err != nil {
+		result["v5Error"] = v5Err.Error()
+	}
+	return result, nil
 }
 
 // Methods 返回全部方法名，按字母排序。导出函数统一带 recover 护栏。
@@ -495,7 +539,25 @@ var methods = map[string]method{
 	"castDesktopStatus": oneString(func(ctx context.Context, c *sdk.Client, sessionID string) (any, error) {
 		return castDesktopStatus(sessionID)
 	}),
+	// resolvePlayback：V5 优先，旧 app-sdk 链路兜底（2027-01-01）。
+	//
+	// 投屏连播下一集与投屏恢复调用的就是本方法，此前只走旧 app-sdk 链路
+	// （video_tab GET + multi POST，旧代际签名）。2027-01-01 实测该链路对任何设备
+	// 都是 HTTP 200 + 空 body（保留 x-medusa 仍空：旧代际签名整体被淘汰），而 V5
+	// 的全部形态都活着——投屏连播 / 恢复对红果源因此取流失败。
+	//
+	// 为什么 V5 优先、而不是失败后再补 V5：旧链路每次白打 2–3 个请求（约 1–2s）。
+	// V5 失败（含熔断打开时的 breaker-open）才走下面的旧实现，旧实现整体保留为
+	// 兜底，结果仍是 channel=app-sdk。V5 结果与 resolvePlaybackWeb 同构（channel
+	// =v5-*，带内容密钥），缓存键共用：投屏连播可直接命中播放页已解析的模型。
 	"resolvePlayback": oneString(func(ctx context.Context, c *sdk.Client, id string) (any, error) {
+		if pb, key, source, err := resolvePlaybackViaV5(ctx, c, id); err == nil {
+			result := playbackResult{Playback: pb, Channel: "v5-" + source}
+			if key.Hex != "" {
+				result.ContentKey = &key
+			}
+			return result, nil
+		}
 		pb, err := c.ResolvePlayback(ctx, id, sdk.PlaybackOptions{})
 		// 编码协商降级：服务端按客户端版本下发编码，当前档位（73932+）对
 		// 部分新剧集只给 bytevc2（字节自研，开源内核无解码器）；按兼容档位
@@ -571,8 +633,11 @@ var methods = map[string]method{
 		}
 		return c.ListDanmaku(ctx, seriesID, episodeID, o)
 	},
+	// resetDevice = 重置全部匿名设备身份 + 清进程内失败状态（见 resetAllDevices）。
+	// 播放器自愈重试与设置页「重置匿名设备」共用这一入口。
 	"resetDevice": noArgs(func(ctx context.Context, c *sdk.Client) (any, error) {
-		return nil, c.ResetDevice(ctx)
+		result, err := resetAllDevices(ctx, c)
+		return result, err
 	}),
 	// DeviceID loads the saved profile or initializes it when missing.
 	"restoreMissingPlaybackProfile": noArgs(func(ctx context.Context, c *sdk.Client) (any, error) {

@@ -38,10 +38,33 @@ void main() {
     final end = source.indexOf('Widget _buildLoadError(', start);
     final body = source.substring(start, end);
     expect(body, contains('error == null && _playbackFailure == null'));
-    expect(body, contains('playbackNeedsAccess(error)'));
+    // 2027-01-01：门禁从「访问限制一律不给重试」改为「只有需要登录不给」；
+    // 通道级错误先自愈（重置设备 + 清通道失败状态）再重开，冷却窗口内普通重试。
+    expect(body, contains('retryOffered(error)'));
+    expect(body, contains('retryNeedsSelfHeal(error)'));
+    expect(body, contains('_selfHealCooldown.ready'));
+    expect(body, contains('await _selfHealBeforeRetry();'));
+    expect(body, isNot(contains('playbackNeedsAccess(error)')));
     expect(body, contains('manual: true, retry: true'));
     expect(source, contains('onPressed: _retryCurrentEpisode'));
     expect(source, contains('onRetry: _retryCurrentEpisode'));
+    expect(source, contains('if (retryOffered(e))'));
+
+    // 自愈先盖住错误面板再重置设备：按钮点不到，天然防重入。
+    final healStart = body.indexOf('Future<void> _selfHealBeforeRetry()');
+    expect(healStart, greaterThan(0));
+    final heal = body.substring(healStart);
+    // 两个锚点都必须真实存在：indexOf 找不到时返回 -1，直接比大小会让
+    // 「_loadError = null 被删掉」以 -1 < resetAt 假通过。
+    final clearAt = heal.indexOf('_loadError = null;');
+    final resetAt = heal.indexOf('await api.resetDevice();');
+    expect(clearAt, greaterThanOrEqualTo(0), reason: '自愈必须先清 _loadError');
+    expect(resetAt, greaterThanOrEqualTo(0));
+    expect(clearAt, lessThan(resetAt));
+    expect(heal, contains("'正在重置设备并恢复播放通道…'"));
+    // 重置失败只记日志，不中断随后的普通重试。
+    expect(heal, contains("'重置设备失败，改为普通重试"));
+
     final open = source.substring(
       source.indexOf('Future<void> _openEpisode('),
       start,

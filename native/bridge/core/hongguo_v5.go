@@ -132,6 +132,23 @@ func v5NoteOK() {
 	v5openUntil = time.Time{}
 }
 
+// v5ResetState 清空进程内的 v5 失败状态：失败计数、熔断窗口、在途表与解析缓存。
+// 供 resetDevice（播放器自愈重试）调用：这些状态只存在于进程内存，此前只有重启
+// 应用才会清零——这正是「通道全挂后原地重试一直失败，重启 + 重置设备才恢复」的
+// 机制之一（2027-01-01 复盘；12-18 日志：四腿全空 → 18:39 起 breaker-open 持续 10 分钟）。
+//
+// v5inFlight 置 nil 是安全的：持票方收尾 v5FinishFlight 的 delete 对 nil map 是
+// no-op（且只摘自己那张票），等待方仍经 fl.done 拿到原结果，不会悬挂；之后同集
+// 的请求会自己成为新的持票方。
+func v5ResetState() {
+	v5mu.Lock()
+	defer v5mu.Unlock()
+	v5failStreak = 0
+	v5openUntil = time.Time{}
+	v5inFlight = nil
+	v5cache = map[string]v5cacheEntry{}
+}
+
 // findSidecarScript 定位 sidecar 脚本：环境变量覆盖 → exe 同目录 → 仓库开发路径。
 func findSidecarScript() string {
 	if env := os.Getenv("HONGGUO_V5_SCRIPT"); env != "" {
@@ -206,6 +223,11 @@ func resolveViaV5(ctx context.Context, c *sdk.Client, episodeID string) (*model.
 	return v5Resolve(ctx, c, profilePathOf(c), episodeID, resolveViaV5Uncached)
 }
 
+// resolvePlaybackViaV5 是 resolvePlayback（FFI 方法）使用的 v5 解析入口。包级变量
+// 仅供测试注入（与 v5Resolve 的 resolve 参数同一思路：离线复现不触网），生产恒为
+// resolveViaV5，因此与 resolvePlaybackWeb 共用熔断器、在途表与解析缓存。
+var resolvePlaybackViaV5 = resolveViaV5
+
 // v5Resolver 是一次未缓存的 v5 解析（实现见 resolveViaV5Uncached）。
 type v5Resolver func(ctx context.Context, c *sdk.Client, profilePath, episodeID string) (*model.Playback, model.ContentKey, string, error)
 
@@ -266,7 +288,12 @@ func v5Resolve(ctx context.Context, c *sdk.Client, profilePath, episodeID string
 func v5FinishFlight(cacheKey string, fl *v5Flight, pb *model.Playback, key model.ContentKey, source string, err error) {
 	fl.playback, fl.key, fl.source, fl.err = pb, key, source, err
 	v5mu.Lock()
-	delete(v5inFlight, cacheKey)
+	// 只摘自己那张票：v5ResetState 把在途表置空后，同集的新请求会重建表并成为
+	// 新的持票方；无条件 delete 会把它的票提前摘掉（后果只是多一次并行解析，
+	// 不会悬挂，但没必要）。
+	if v5inFlight[cacheKey] == fl {
+		delete(v5inFlight, cacheKey)
+	}
 	v5mu.Unlock()
 	close(fl.done)
 }
@@ -496,6 +523,18 @@ func v5Profile() (code, name string) {
 	return v5ProfileDefaultCode, v5ProfileDefaultName
 }
 
+// v5Level4Enabled 报告单集 POST 是否每个 host 先试 device_level=4。
+//
+// 2027-01-01 实网：同一请求 device_level=1 回的 360p/480p/540p/720p 全是 bytevc2
+// （开源内核无解码器），只有 1080p 是 bytevc1；device_level=4 则 5 档全 bytevc1，
+// 内容密钥同源。因此 lv4 优先，空响应才在同一 host 补一次 lv1（见 resolvePureSingleV5）。
+//
+// HONGGUO_V5_LEVEL=1 关闭，回到「仅 lv1」的旧行为。这是运行时回滚开关：
+// 不必发版，设环境变量重启即可。
+func v5Level4Enabled() bool {
+	return strings.TrimSpace(os.Getenv("HONGGUO_V5_LEVEL")) != "1"
+}
+
 // withV5Profile 把画像写进形态：version_code/version_name 会同时进入 query、
 // UA 与 x-medusa 明文字段 7，三者必须同源，所以只在这里改一处。
 func withV5Profile(shape sdk.V5Shape) sdk.V5Shape {
@@ -554,15 +593,47 @@ func trySingleShape(ctx context.Context, c *sdk.Client, episodeID string, shape 
 	return pb, key, nil
 }
 
+// resolvePureSingleV5 依次在三个 host 上发单集 POST，每个 host 先 device_level=4
+// （全 bytevc1）再 device_level=1；拿到可播模型即返回。成功路径仍是 1 次请求/集，
+// 只有 lv4 空响应（或回的模型全 bytevc2）才在同一 host 补一次 lv1；
+// HONGGUO_V5_LEVEL=1 时跳过 lv4，与旧行为完全一致（只发 lv1，且不重复请求）。
 func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (*model.Playback, model.ContentKey, error) {
 	if c == nil {
 		return nil, model.ContentKey{}, errors.New("single: client-missing")
 	}
 	code, name := v5Profile()
+	level4 := v5Level4Enabled()
 	var firstErr error
+	// lv4 回了模型但全是 bytevc2（编码协商也没救回来）时留作兜底：所有 host 的
+	// lv1 都空、画像阶梯也没补到，才回头用它——有模型总比没有强，播放器还有
+	// bytevc2 转码兜底。
+	var (
+		fallbackPB  *model.Playback
+		fallbackKey model.ContentKey
+		fallbackErr error
+	)
 	for _, shape := range singleShapes(code, name) {
 		if err := ctx.Err(); err != nil {
 			return nil, model.ContentKey{}, err
+		}
+		// 同一形态只改 device_level：host / 路径 / 画像 / 签名都不变。
+		var level4Err error
+		if level4 {
+			high := shape
+			high.DeviceLevel = 4
+			pb, key, err := trySingleShape(ctx, c, episodeID, high)
+			if pb != nil && !allStreamsBytevc2(pb) {
+				return pb, key, err
+			}
+			if pb != nil {
+				// 全 bytevc2 的 lv4 模型不当场接受：2027-01-01 实测 lv1 至少
+				// 1080p 是 bytevc1，同 host 补一次 lv1 往往就有可播档。
+				if fallbackPB == nil {
+					fallbackPB, fallbackKey, fallbackErr = pb, key, err
+				}
+			} else {
+				level4Err = err
+			}
 		}
 		pb, key, err := trySingleShape(ctx, c, episodeID, shape)
 		if pb != nil {
@@ -570,6 +641,10 @@ func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (
 		}
 		if firstErr == nil {
 			firstErr = err
+			if level4Err != nil {
+				// 诊断里两档都留痕：否则日志会让人以为 lv4 没试过。
+				firstErr = fmt.Errorf("lv4: %v; lv1: %w", level4Err, err)
+			}
 		}
 	}
 	// 画像阶梯：默认画像在三个 host 上全空时，补一次更新的画像。
@@ -586,6 +661,9 @@ func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (
 		if pb != nil {
 			return pb, key, err
 		}
+	}
+	if fallbackPB != nil {
+		return fallbackPB, fallbackKey, fallbackErr
 	}
 	if firstErr == nil {
 		firstErr = errors.New("single: no playback model")

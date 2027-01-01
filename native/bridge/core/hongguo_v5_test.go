@@ -22,13 +22,9 @@ const v5TestProfile = `C:\Users\t\AppData\aquan_device.json`
 const v5TestEpisode = "7695629314057849880"
 
 // v5ResetForTest 清空 v5 的缓存 / 在途 / 熔断状态（包级共享，逐用例隔离）。
+// 直接复用生产的 v5ResetState：测试隔离与自愈重试清的是同一份状态。
 func v5ResetForTest() {
-	v5mu.Lock()
-	defer v5mu.Unlock()
-	v5cache = map[string]v5cacheEntry{}
-	v5inFlight = nil
-	v5failStreak = 0
-	v5openUntil = time.Time{}
+	v5ResetState()
 }
 
 // fakeV5Model 是离线替身返回的 v5 模型：5 轨（360p-1080p）+ 内容密钥。
@@ -252,6 +248,58 @@ func TestV5ResolveBreakerOpenShortCircuits(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("熔断打开不应解析，实际 %d 次", got)
+	}
+}
+
+// 自愈重试的第一步：熔断打开（连续 3 次失败）后 v5ResetState 必须让熔断关闭、
+// 失败计数归零、解析缓存清空——否则用户的「重试」仍是 breaker-open 短路或命中
+// 旧缓存，等于没重试（此前只有重启应用才能清掉这些进程内状态）。
+func TestV5ResetStateClosesBreakerAndClearsCache(t *testing.T) {
+	v5ResetForTest()
+	t.Cleanup(v5ResetForTest)
+
+	v5mu.Lock()
+	v5cache[v5TestProfile+"|"+v5TestEpisode] = v5cacheEntry{
+		playback: &model.Playback{EpisodeID: v5TestEpisode}, source: v5SourceNative,
+		expires: time.Now().Add(time.Hour),
+	}
+	v5mu.Unlock()
+	for i := 0; i < sidecarFailStreak; i++ {
+		v5NoteFail()
+	}
+	if !v5BreakerOpen() {
+		t.Fatal("连续失败应打开熔断")
+	}
+
+	v5ResetState()
+	if v5BreakerOpen() {
+		t.Fatal("v5ResetState 后熔断应关闭")
+	}
+	v5mu.Lock()
+	streak, cached, inflight := v5failStreak, len(v5cache), v5inFlight
+	v5mu.Unlock()
+	if streak != 0 || cached != 0 || inflight != nil {
+		t.Fatalf("v5ResetState 后状态应清零: streak=%d cache=%d inflight=%v", streak, cached, inflight)
+	}
+
+	// 复位后是真实请求：既不命中旧缓存，也不被熔断短路；失败计数从 0 重新累计。
+	var calls int32
+	_, _, _, err := v5Resolve(context.Background(), nil, v5TestProfile, v5TestEpisode,
+		func(context.Context, *sdk.Client, string, string) (*model.Playback, model.ContentKey, string, error) {
+			atomic.AddInt32(&calls, 1)
+			return nil, model.ContentKey{}, "", errors.New("still down")
+		})
+	if !errors.Is(err, ErrV5Unavailable) {
+		t.Fatalf("仍应按 v5 不可用返回: %v", err)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("复位后应发起真实解析，实际 %d 次", calls)
+	}
+	v5mu.Lock()
+	streak = v5failStreak
+	v5mu.Unlock()
+	if streak != 1 {
+		t.Fatalf("失败计数应从 0 重新累计，实际 %d", streak)
 	}
 }
 

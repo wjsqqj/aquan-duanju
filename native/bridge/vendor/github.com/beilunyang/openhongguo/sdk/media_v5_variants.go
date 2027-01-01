@@ -70,6 +70,11 @@ func V5ShapeTabGET() V5Shape {
 // V5ShapeSinglePOST 是单集 video_model POST（hongguoTV-fyworld 0.1.40 形态）。
 // device_level 取 1：2026-11-26 实测 level=2 时 720p 以下下发 bytevc2（开源
 // 内核解不了），level=1/4 时 5 档全 bytevc1，因此固定 1 以保证可播档位齐全。
+//
+// 2027-01-01 复测：服务端又变了——level=1 的 360p–720p 四档已是 bytevc2、
+// 只有 1080p 是 bytevc1，而 level=4 仍 5 档全 bytevc1。这里的默认值不动
+// （拷贝后改 DeviceLevel 即可），由调用方 core.resolvePureSingleV5 决定
+// 「每 host 先 4 再 1」的顺序（见 hongguo-fetch-contract.md）。
 func V5ShapeSinglePOST() V5Shape {
 	return V5Shape{
 		Name: "single-post-v5", Method: "POST",

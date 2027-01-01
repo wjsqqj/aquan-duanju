@@ -33,11 +33,15 @@ Duration playbackRetryDelay(Object error) {
 
 String playbackLoadErrorText(Object error) {
   if (error is! AquaException) return '加载失败，请稍后再试';
+  // 文案里的「点重试会重置设备」与 playback_self_heal.retryNeedsSelfHeal 对齐：
+  // 这四类都是通道级错误，播放器的重试按钮会先自愈再重新取流。
   return switch (error.code) {
     AquaCode.profileNotFound => '本机的匿名设备档案缺失，重试时会先恢复档案',
-    AquaCode.anonymousLimited => '匿名访问已达到上限，请在红果 App 登录后观看',
-    AquaCode.deviceRejected => '红果暂时拒绝当前设备访问，请在红果 App 检查访问状态',
-    AquaCode.challengeRequired => '红果要求验证，请在红果 App 完成验证',
+    AquaCode.anonymousLimited => '当前设备已达到匿名访问上限，点「重试」会重置设备后重试',
+    AquaCode.deviceRejected => '红果暂时拒绝当前设备访问，点「重试」会重置设备后重试',
+    AquaCode.challengeRequired => '红果要求验证，点「重试」会重置设备后重试',
+    AquaCode.playbackUnavailable =>
+      '播放通道暂时不可用，点「重试」会自动重置设备并恢复',
     _ => error.friendlyText,
   };
 }

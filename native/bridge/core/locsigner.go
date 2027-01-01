@@ -35,7 +35,15 @@ var localSigner struct {
 	signer  *hongguov5.LocalSigner
 	failed  error
 	enabled bool
+	// generation 每次作废缓存（切换目录 / resetLocalSigner）时递增。
+	// NewLocalSigner 要跑数秒且不持锁；期间若发生复位，完成后的产物属于旧一代
+	// 设备，不能写回缓存——否则 resetDevice 刚丢掉的旧签名器会被重新装回来。
+	generation uint64
 }
+
+// newLocalSigner 是 localSignerEnsure 用的构造函数；包级变量仅供测试注入
+// （真构造要 cgo + 素材，离线用例跑不了），生产恒为 hongguov5.NewLocalSigner。
+var newLocalSigner = hongguov5.NewLocalSigner
 
 // enableLocalSigner 把本地签名器挂到 SDK transport 上；dataDir 为空或已关闭时摘除钩子。
 func enableLocalSigner(dataDir string) {
@@ -51,6 +59,7 @@ func enableLocalSigner(dataDir string) {
 		// 设备目录变了：旧签名器（设备身份/会话）作废。
 		localSigner.signer = nil
 		localSigner.failed = nil
+		localSigner.generation++
 	}
 	localSigner.mu.Unlock()
 	sdk.SetExternalSigner(localSignerHook)
@@ -62,6 +71,21 @@ func disableLocalSigner() {
 	localSigner.enabled = false
 	localSigner.mu.Unlock()
 	sdk.SetExternalSigner(nil)
+}
+
+// resetLocalSigner 丢弃缓存的签名器与初始化失败缓存；不改 enabled / dataDir，
+// 钩子保持挂载，下一次使用时由 localSignerEnsure 以当前设备档案重新初始化。
+//
+// 供 resetDevice（播放器自愈重试）在轮换 v5 设备后调用：内存里的签名器持有
+// 旧设备的参数与 mssdk 会话令牌，继续复用等于用旧身份签名。failed 一并清——
+// 初始化偶发失败会被永久缓存（只在 dataDir 变化时才清），是「重启才恢复」的
+// 另一种形态（2027-01-01）。
+func resetLocalSigner() {
+	localSigner.mu.Lock()
+	defer localSigner.mu.Unlock()
+	localSigner.signer = nil
+	localSigner.failed = nil
+	localSigner.generation++
 }
 
 // localSignerHook 是注册给 SDK 的签名函数：首次调用时初始化，之后复用。
@@ -93,12 +117,20 @@ func localSignerEnsure() (*hongguov5.LocalSigner, error) {
 		localSigner.mu.Unlock()
 		return signer, nil
 	}
-	dataDir := localSigner.dataDir
+	dataDir, gen := localSigner.dataDir, localSigner.generation
 	localSigner.mu.Unlock()
 
-	created, err := hongguov5.NewLocalSigner(dataDir)
+	created, err := newLocalSigner(dataDir)
 	localSigner.mu.Lock()
 	defer localSigner.mu.Unlock()
+	if localSigner.generation != gen {
+		// 初始化期间发生了复位（resetLocalSigner / 切目录）：产物属于旧一代设备，
+		// 只给本次调用用，不写回缓存——下一次调用会以新身份重新初始化。
+		if err != nil {
+			return nil, err
+		}
+		return created, nil
+	}
 	if err != nil {
 		localSigner.failed = err
 		fmt.Fprintf(os.Stderr, "[locsign] init failed: %v\n", err)
